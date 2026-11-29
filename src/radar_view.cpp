@@ -11,6 +11,7 @@
 #include "coastline.h"
 #include "trail_path.h"
 #include <lvgl.h>
+#include "src/draw/sw/lv_draw_sw.h"    // lv_draw_sw_ctx_t: the flow painter's draw context
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -55,6 +56,7 @@
 #define SWEEP_TRAIL_DEG   38.0f
 #define SWEEP_TRAIL_STEPS 20
 #define SWEEP_TRAIL_OPA   72
+#define SWEEP_MAX_STEP_MS (4 * SWEEP_FRAME_MS)   // longest catch-up step after a slow frame
 
 // vessel glyph colours (photo look): calm blue contacts, bright green for the selected one
 #define VESSEL_BLUE  lv_color_hex(0x4AA8FF)
@@ -63,7 +65,12 @@
 // ---- vessel / flow / orb config ----
 #define TAP_RADIUS_PX     40    // generous finger-tap catch radius (picks the nearest glyph within it)
 #define FLOW_MAX          700
-#define FLOW_REDRAW_EVERY 80
+#define INV_MERGE_SLACK_PX 1500 // partial invalidation: merge two areas when their union adds at most this many px
+#define INV_MAX_SHIP_AREAS 18   // ship layer: past this many areas, take their union instead
+#define INV_MAX_FLOW_AREAS 6    // flow layer: the same (both stay well under LV_INV_BUF_SIZE 32)
+#define SHIP_DRAW_PAD_PX  30    // everything a vessel paints around its position: glyph, alert,
+                                // selection and watch rings (26 px + 2 px wide)
+#define ORB_DRAW_PAD_PX   46    // Orb: the waves (BALL_R + 3 + WAVE_EXPAND, 3 px wide), arrows
 #define FLOW_OPA          55
 #define ORB_BLIPS         7
 #define ORB_ARROWS        8
@@ -95,6 +102,7 @@ static int        s_flowGenMax      = 14;          // ...and an age cap in updat
 static lv_timer_t *s_timer    = nullptr;
 static float       s_sweepDeg = 0.0f;
 static float       s_prevSweepDeg = 0.0f;
+static uint32_t    s_sweepLastMs  = 0;   // lv_tick of the last sweep step (0: none yet)
 static float       s_wavePhase = 0.0f;
 static uint32_t    s_lastUpdateMs = 0;       // smooth-motion: cadence + animation clock
 static uint32_t    s_animStartMs  = 0;
@@ -106,7 +114,6 @@ static std::string s_watchMmsi;   // user-watched vessel ("a friend's boat"); hi
 
 struct FlowSeg { lv_point_t a, b; uint16_t gen; };   // gen = the update it was laid down on
 static std::deque<FlowSeg> s_flow;
-static int s_flowRedrawCtr = 0;
 static uint16_t s_flowGen = 0;        // ++ each update(); flow segments fade out after s_flowGenMax updates
 
 // Trail points live in PSRAM on the device: a long trail holds a few dozen points per
@@ -222,21 +229,77 @@ static inline lv_point_t rot_pt(float px, float py, float deg, lv_coord_t ox, lv
 }
 
 // =============================== flow map ====================================
-static void flow_draw_seg(const FlowSeg &s) {
-    if (!s_flowCanvas) return;
+// A flow segment's dirty rect: its line, padded for the 2 px anti-aliased stroke.
+static inline lv_area_t flow_seg_rect(const FlowSeg &s) {
+    lv_area_t r = { (lv_coord_t)(LV_MIN(s.a.x, s.b.x) - 3), (lv_coord_t)(LV_MIN(s.a.y, s.b.y) - 3),
+                    (lv_coord_t)(LV_MAX(s.a.x, s.b.x) + 3), (lv_coord_t)(LV_MAX(s.a.y, s.b.y) + 3) };
+    return r;
+}
+
+// Paint flow segments into the canvas buffer within `rect` (the canvas covers the screen
+// at 0,0, so canvas and screen coordinates are the same) and invalidate only that rect.
+// clear: wipe the rect first and redraw every segment that touches it (removing aged
+// ones); otherwise draw just `only` on top. lv_canvas_draw_line would invalidate the
+// whole 466x466 canvas, and with it the whole screen, every time a vessel moved.
+// The stand-in display is the one lv_canvas_draw_* builds (init_fake_disp), clipped.
+static void flow_paint(const lv_area_t &rect, bool clear, const FlowSeg *only) {
+    if (!s_flowCanvas || !s_flowBuf) return;
+    lv_img_dsc_t *img = lv_canvas_get_img(s_flowCanvas);
+    const lv_coord_t w = img->header.w, h = img->header.h;
+    lv_area_t clip = { LV_MAX(rect.x1, (lv_coord_t)0), LV_MAX(rect.y1, (lv_coord_t)0),
+                       LV_MIN(rect.x2, (lv_coord_t)(w - 1)), LV_MIN(rect.y2, (lv_coord_t)(h - 1)) };
+    if (clip.x2 < clip.x1 || clip.y2 < clip.y1) return;
+    if (clear) {
+        const size_t bpp = LV_IMG_PX_SIZE_ALPHA_BYTE;        // colour + alpha; all-zero = transparent
+        uint8_t *data = (uint8_t *)img->data;
+        for (lv_coord_t y = clip.y1; y <= clip.y2; ++y)
+            memset(data + ((size_t)y * w + clip.x1) * bpp, 0, (size_t)(clip.x2 - clip.x1 + 1) * bpp);
+    }
+    static lv_disp_t fake;                                    // LVGL thread only
+    static lv_disp_drv_t drv;
+    static lv_draw_sw_ctx_t sw_ctx;
+    lv_area_t buf_area = { 0, 0, (lv_coord_t)(w - 1), (lv_coord_t)(h - 1) };
+    lv_memset_00(&fake, sizeof(fake));
+    fake.driver = &drv;
+    lv_disp_drv_init(&drv);
+    drv.hor_res = w;
+    drv.ver_res = h;
+    lv_draw_sw_init_ctx(&drv, &sw_ctx.base_draw);
+    drv.draw_ctx = &sw_ctx.base_draw;
+    sw_ctx.base_draw.clip_area = &clip;
+    sw_ctx.base_draw.buf_area = &buf_area;
+    sw_ctx.base_draw.buf = (void *)img->data;
+    lv_disp_drv_use_generic_set_px_cb(&drv, img->header.cf);  // alpha canvas: per-pixel writes
+
+    lv_disp_t *refr_ori = _lv_refr_get_disp_refreshing();
+    _lv_refr_set_disp_refreshing(&fake);
     lv_draw_line_dsc_t d;
     lv_draw_line_dsc_init(&d);
     d.color = orb() ? ORB_FLOW : s_cRing;
     d.width = 2;
     d.opa = FLOW_OPA;
-    lv_point_t pts[2] = { s.a, s.b };
-    lv_canvas_draw_line(s_flowCanvas, pts, 2, &d);
+    if (only) {
+        lv_point_t a = only->a, b = only->b;
+        lv_draw_line(&sw_ctx.base_draw, &d, &a, &b);
+    } else {
+        for (const FlowSeg &sg : s_flow) {
+            const lv_area_t r = flow_seg_rect(sg);
+            if (r.x2 < clip.x1 || r.x1 > clip.x2 || r.y2 < clip.y1 || r.y1 > clip.y2) continue;
+            lv_point_t a = sg.a, b = sg.b;
+            lv_draw_line(&sw_ctx.base_draw, &d, &a, &b);
+        }
+    }
+    _lv_refr_set_disp_refreshing(refr_ori);
+    lv_draw_sw_deinit_ctx(&drv, &sw_ctx.base_draw);
+    lv_obj_invalidate_area(s_flowCanvas, &clip);
 }
+
+static void flow_draw_seg(const FlowSeg &s) { flow_paint(flow_seg_rect(s), false, &s); }
 
 static void flow_redraw_all(void) {
     if (!s_flowCanvas) return;
-    lv_canvas_fill_bg(s_flowCanvas, lv_color_black(), LV_OPA_TRANSP);
-    for (const FlowSeg &s : s_flow) flow_draw_seg(s);
+    const lv_area_t all = { 0, 0, SCREEN_W - 1, SCREEN_H - 1 };
+    flow_paint(all, true, nullptr);
 }
 
 // =============================== grid ========================================
@@ -358,6 +421,53 @@ static inline void area_union(lv_area_t &d, const lv_area_t &s) {
     d.x2 = LV_MAX(d.x2, s.x2); d.y2 = LV_MAX(d.y2, s.y2);
 }
 
+// ---- partial invalidation (update()) ----
+// Two areas merge when their bounding box costs at most INV_MERGE_SLACK_PX more pixels than
+// the two did apart (so a row of nearby vessels does not chain into one screen-sized box);
+// past maxAreas the union is taken. Keeps the pending-area count far under LVGL's
+// LV_INV_BUF_SIZE (32), above which LVGL repaints the whole screen anyway.
+static inline int32_t area_px(const lv_area_t &a) {
+    return (int32_t)(a.x2 - a.x1 + 1) * (int32_t)(a.y2 - a.y1 + 1);
+}
+static int inv_merge(lv_area_t *a, int n, int maxAreas) {
+    if (n <= 1) return n;
+    for (;;) {
+        bool merged = false;
+        for (int i = 0; i < n && !merged; ++i) {
+            for (int j = i + 1; j < n; ++j) {
+                lv_area_t u = a[i];
+                area_union(u, a[j]);
+                if (area_px(u) > area_px(a[i]) + area_px(a[j]) + INV_MERGE_SLACK_PX) continue;
+                a[i] = u;
+                a[j] = a[--n];
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) break;
+    }
+    if (n > maxAreas) {
+        for (int i = 1; i < n; ++i) area_union(a[0], a[i]);
+        n = 1;
+    }
+    return n;
+}
+
+// Everything one vessel paints in the ship layer: glyph / dot / ball and its rings or
+// off-range arrow (SHIP_DRAW_PAD_PX / ORB_DRAW_PAD_PX), plus its trail.
+static void ship_bounds(const ShipDraw &sh, lv_area_t &a) {
+    const lv_coord_t pad = orb() ? ORB_DRAW_PAD_PX : SHIP_DRAW_PAD_PX;
+    a.x1 = sh.pos.x - pad; a.y1 = sh.pos.y - pad;
+    a.x2 = sh.pos.x + pad; a.y2 = sh.pos.y + pad;
+    for (const lv_point_t &p : sh.trail) {
+        const lv_coord_t pad = TRAIL_HEAD_W + 1;
+        if (p.x - pad < a.x1) a.x1 = p.x - pad;
+        if (p.y - pad < a.y1) a.y1 = p.y - pad;
+        if (p.x + pad > a.x2) a.x2 = p.x + pad;
+        if (p.y + pad > a.y2) a.y2 = p.y + pad;
+    }
+}
+
 // Advance each glyph from its previous position toward the new target (ease-out),
 // invalidating only the small region each one occupies.
 static void interp_step(void) {
@@ -374,6 +484,12 @@ static void interp_step(void) {
         lv_point_t np; np.x = nx; np.y = ny;
         lv_area_t inv = glyph_bbox(sh.pos);
         area_union(inv, glyph_bbox(np));
+        if (!sh.trail.empty()) {                         // the trail's connector ends at its newest point
+            const lv_point_t h = sh.trail.back();
+            const lv_coord_t pad = TRAIL_HEAD_W + 1;
+            const lv_area_t hb = { (lv_coord_t)(h.x - pad), (lv_coord_t)(h.y - pad), (lv_coord_t)(h.x + pad), (lv_coord_t)(h.y + pad) };
+            area_union(inv, hb);
+        }
         sh.pos = np;
         lv_obj_invalidate_area(s_shipLayer, &inv);
     }
@@ -400,8 +516,15 @@ static void sweep_timer_cb(lv_timer_t *t) {
         return;
     }
     if (!s_sweepEnabled) return;          // sweep disabled: glyph interpolation above still runs
+    // Advance by the time that actually passed, so a late tick catches up instead of the
+    // sweep slowing down whenever a frame runs long; a long stall (over SWEEP_MAX_STEP_MS)
+    // resumes rather than jumping.
+    const uint32_t nowMs = lv_tick_get();
+    uint32_t stepMs = s_sweepLastMs ? nowMs - s_sweepLastMs : (uint32_t)SWEEP_FRAME_MS;
+    if (stepMs > SWEEP_MAX_STEP_MS) stepMs = SWEEP_MAX_STEP_MS;
+    s_sweepLastMs = nowMs;
     s_prevSweepDeg = s_sweepDeg;
-    s_sweepDeg += 360.0f * (float)SWEEP_FRAME_MS / (float)SWEEP_PERIOD_MS;
+    s_sweepDeg += 360.0f * (float)stepMs / (float)SWEEP_PERIOD_MS;
     if (s_sweepDeg >= 360.0f) s_sweepDeg -= 360.0f;
     if (!s_sweep) return;
     lv_area_t a, b, area;
@@ -735,7 +858,6 @@ void init(void *lv_parent) {
     s_trails.clear();
     s_flow.clear();
     s_selMmsi.clear();
-    s_flowRedrawCtr = 0;
 
     lv_obj_clear_flag(parent, LV_OBJ_FLAG_SCROLLABLE);
 
@@ -811,6 +933,15 @@ void update(const std::vector<Ship> &ships, const RadarSettings &s) {
     const float R = (float)RADAR_R_OUTER_PX;
     const double rangeKm = (double)s.rangeNm * 1.852;   // coastline projection works in km
     ++s_flowGen;
+    // Flow segments dropped this update: only their rects are repainted afterwards.
+    static lv_area_t gone[64];
+    int nGone = 0;
+    auto dropFront = [&]() {
+        const lv_area_t r = flow_seg_rect(s_flow.front());
+        if (nGone < (int)(sizeof(gone) / sizeof(gone[0]))) gone[nGone++] = r;
+        else area_union(gone[0], r);
+        s_flow.pop_front();
+    };
 
     // Reproject the coastline only when the scope geometry actually changes.
     static double s_coLat = 1e9, s_coLon = 1e9; static float s_coRange = -1.0f;
@@ -907,7 +1038,7 @@ void update(const std::vector<Ship> &ships, const RadarSettings &s) {
                 if (s_flowMax > 0 && rec.hasLast) {
                     FlowSeg seg = { rec.last, target, s_flowGen };
                     s_flow.push_back(seg);
-                    while ((int)s_flow.size() > s_flowMax) s_flow.pop_front();
+                    while ((int)s_flow.size() > s_flowMax) dropFront();
                     flow_draw_seg(seg);
                 }
                 // The trail keeps where the glyph has been, not where it is gliding to:
@@ -931,12 +1062,8 @@ void update(const std::vector<Ship> &ships, const RadarSettings &s) {
 
     // Fade the flow layer by AGE: drop segments older than s_flowGenMax updates.
     if (s_flowGenMax > 0 && !s_flow.empty()) {
-        bool pruned = false;
-        while (!s_flow.empty() && (uint16_t)(s_flowGen - s_flow.front().gen) > (uint16_t)s_flowGenMax) {
-            s_flow.pop_front();
-            pruned = true;
-        }
-        if (pruned) flow_redraw_all();
+        while (!s_flow.empty() && (uint16_t)(s_flowGen - s_flow.front().gen) > (uint16_t)s_flowGenMax)
+            dropFront();
     }
 
     // nearest first (the blips + the list); cap to keep work bounded
@@ -944,10 +1071,9 @@ void update(const std::vector<Ship> &ships, const RadarSettings &s) {
               [](const ShipDraw &a, const ShipDraw &b) { return a.distNm < b.distNm; });
     if (out.size() > 20) out.resize(20);
 
-    if (++s_flowRedrawCtr >= FLOW_REDRAW_EVERY) {
-        s_flowRedrawCtr = 0;
-        flow_redraw_all();
-    }
+    // repaint just where flow segments were dropped (clear + redraw what is still there)
+    nGone = inv_merge(gone, nGone, INV_MAX_FLOW_AREAS);
+    for (int i = 0; i < nGone; ++i) flow_paint(gone[i], true, nullptr);
 
     if (s_rangeLbl) {                                 // keep the range label in sync with settings
         char r[16];
@@ -962,8 +1088,15 @@ void update(const std::vector<Ship> &ships, const RadarSettings &s) {
     s_lastUpdateMs = now;
     s_animStartMs  = now;
 
+    // Invalidate only where vessels were and are now, not the whole ship layer (which is
+    // the whole screen): a full repaint every second is what made the sweep hitch.
+    static lv_area_t dirty[2 * 20];
+    int nDirty = 0;
+    for (const ShipDraw &sh : s_ships) if (nDirty < 20) ship_bounds(sh, dirty[nDirty++]);
     s_ships = std::move(out);
-    if (s_shipLayer) lv_obj_invalidate(s_shipLayer);
+    for (const ShipDraw &sh : s_ships) if (nDirty < 40) ship_bounds(sh, dirty[nDirty++]);
+    nDirty = inv_merge(dirty, nDirty, INV_MAX_SHIP_AREAS);
+    if (s_shipLayer) for (int i = 0; i < nDirty; ++i) lv_obj_invalidate_area(s_shipLayer, &dirty[i]);
 }
 
 int hitTest(int x, int y) {
