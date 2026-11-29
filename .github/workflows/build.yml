@@ -1,0 +1,42 @@
+name: Build firmware
+
+# Builds the firmware on every pull request (and on demand) and uploads the images as a
+# workflow artifact. Releases still come from release.yml (tags).
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install PlatformIO + esptool
+        run: pip install platformio esptool
+      - name: Build firmware
+        run: pio run -e esp32-s3-amoled-175
+      - name: Host tests
+        run: ./tests/run_host_tests.sh
+      - name: Package USB and OTA images
+        run: |
+          set -euo pipefail
+          B=.pio/build/esp32-s3-amoled-175
+          BOOT_APP0="$(find "$HOME/.platformio/packages" -name boot_app0.bin -path '*framework-arduinoespressif32*' | head -1)"
+          mkdir -p firmware
+          python -m esptool --chip esp32s3 merge_bin -o firmware/CapsuleRadarMarine-esp32s3.bin \
+            --flash_mode dio --flash_freq 80m --flash_size 16MB \
+            0x0     "$B/bootloader.bin" \
+            0x8000  "$B/partitions.bin" \
+            0xe000  "$BOOT_APP0" \
+            0x10000 "$B/firmware.bin"
+          cp "$B/firmware.bin" firmware/CapsuleRadarMarine-ota.bin   # app-only image for the web OTA page
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-esp32-s3-amoled-175
+          path: firmware/*.bin
