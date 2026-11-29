@@ -34,6 +34,20 @@ static const float RANGE_STEPS_NM[] = {2.0f, 5.0f, 10.0f, 20.0f, 40.0f};
 #define SCREEN_CX           233
 #define SCREEN_CY           233
 #define RADAR_R_OUTER_PX    218            // outer ring radius in pixels
+#define BOARD_PX_PER_MM     10.49f         // 466 px across the 1.75" (44.5 mm) round panel: sizes trails in mm
+// vessel trails (radar_view.cpp, geometry in trail_path.h): a fixed physical length behind
+// the glyph's stern, heavy at the icon and fading to nothing.
+#define TRAIL_SHORT_MM      2.0f
+#define TRAIL_MED_MM        5.0f
+#define TRAIL_LONG_MM       10.0f
+#define TRAIL_MIN_STEP_PX   3.0f           // store a new trail point once the glyph has moved this far
+#define TRAIL_PTS_MAX       48             // hard cap on stored points per vessel
+#define TRAIL_PIECE_PX      5.0f           // the fade is drawn in pieces this long
+#define TRAIL_HEAD_OPA      230            // opacity right behind the icon...
+#define TRAIL_FADE_EXP      1.6f           // ...falling along this power curve to 0 at the end
+#define TRAIL_HEAD_W        3              // line width behind the icon...
+#define TRAIL_TAIL_W        1              // ...thinning to this at the end
+#define TRAIL_CONNECT_MAX_PX 24            // join the icon's stern to the stored trail only within this
 #define LV_COLOR_DEPTH_BITS 16
 #define LCD_COL_OFFSET      6              // CO5300 column (x) gap on this panel (esp_lcd set_gap 0x06)
 #define LCD_ROW_OFFSET      0              // no row (y) gap
