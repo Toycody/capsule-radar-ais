@@ -51,12 +51,12 @@
 // ---- sweep config ----
 // Thin rotating beam with a short fading trail — the proven, fast sweep from the
 // aircraft project (a filled fan repaints too much coastline/rings on this QSPI panel).
-#define SWEEP_PERIOD_MS   8000
+#define SWEEP_PERIOD_MS   40000   // one revolution, as on Capsule Radar (SWEEP_COMP_PERIOD_MS there)
 #define SWEEP_FRAME_MS    30
 #define SWEEP_TRAIL_DEG   38.0f
 #define SWEEP_TRAIL_STEPS 20
 #define SWEEP_TRAIL_OPA   72
-#define SWEEP_MAX_STEP_MS (4 * SWEEP_FRAME_MS)   // longest catch-up step after a slow frame
+#define SWEEP_MAX_STEP_MS 250   // longest catch-up step after a slow frame
 
 // vessel glyph colours (photo look): calm blue contacts, bright green for the selected one
 #define VESSEL_BLUE  lv_color_hex(0x4AA8FF)
