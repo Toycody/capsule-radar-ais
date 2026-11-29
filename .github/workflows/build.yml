@@ -21,6 +21,8 @@ jobs:
         run: pip install platformio esptool
       - name: Build firmware
         run: pio run -e esp32-s3-amoled-175
+      - name: Host tests
+        run: ./tests/run_host_tests.sh
       - name: Package USB and OTA images
         run: |
           set -euo pipefail
