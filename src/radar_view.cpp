@@ -9,6 +9,7 @@
 #include "config.h"
 #include "geo.h"
 #include "coastline.h"
+#include "trail_path.h"
 #include <lvgl.h>
 #include <math.h>
 #include <stdio.h>
@@ -60,7 +61,6 @@
 #define VESSEL_SEL   lv_color_hex(0x39FF14)
 
 // ---- vessel / flow / orb config ----
-#define TRAIL_MAX         7
 #define TAP_RADIUS_PX     40    // generous finger-tap catch radius (picks the nearest glyph within it)
 #define FLOW_MAX          700
 #define FLOW_REDRAW_EVERY 80
@@ -89,7 +89,7 @@ static lv_obj_t  *s_rangeLbl  = nullptr;
 static bool       s_rangeLblVisible = true;
 static bool       s_sweepEnabled    = true;
 static bool       s_compass         = true;   // N/S/E/W rose letters visible?
-static int        s_trailMax        = TRAIL_MAX;   // per-vessel trail length (0 = off)
+static float      s_trailLenPx      = TRAIL_SHORT_MM * BOARD_PX_PER_MM;   // per-vessel trail length (0 = off)
 static int        s_flowMax         = FLOW_MAX;    // persistent flow-layer segments, count cap (0 = off)
 static int        s_flowGenMax      = 14;          // ...and an age cap in updates so tracks fade out
 static lv_timer_t *s_timer    = nullptr;
@@ -108,6 +108,28 @@ struct FlowSeg { lv_point_t a, b; uint16_t gen; };   // gen = the update it was 
 static std::deque<FlowSeg> s_flow;
 static int s_flowRedrawCtr = 0;
 static uint16_t s_flowGen = 0;        // ++ each update(); flow segments fade out after s_flowGenMax updates
+
+// Trail points live in PSRAM on the device: a long trail holds a few dozen points per
+// vessel, and internal RAM is kept for the TLS handshake (see CLAUDE.md).
+template <typename T> struct TrailAlloc {
+    using value_type = T;
+    TrailAlloc() = default;
+    template <typename U> TrailAlloc(const TrailAlloc<U> &) {}
+    T *allocate(size_t n) {
+#if defined(ESP_PLATFORM)
+        void *p = heap_caps_malloc(n * sizeof(T), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!p) p = malloc(n * sizeof(T));
+#else
+        void *p = malloc(n * sizeof(T));
+#endif
+        if (!p) abort();
+        return static_cast<T *>(p);
+    }
+    void deallocate(T *p, size_t) { free(p); }
+};
+template <typename T, typename U> bool operator==(const TrailAlloc<T> &, const TrailAlloc<U> &) { return true; }
+template <typename T, typename U> bool operator!=(const TrailAlloc<T> &, const TrailAlloc<U> &) { return false; }
+using TrailVec = std::vector<lv_point_t, TrailAlloc<lv_point_t>>;
 
 struct ShipDraw {
     lv_point_t pos;            // current (animated) screen position — what gets drawn
@@ -132,10 +154,13 @@ struct ShipDraw {
     uint8_t    navStatus;      // raw, kept so setColorMode() can recolour in place
     uint16_t   shipType;       // raw AIS type code
     bool       hasAlertFlag;
-    std::vector<lv_point_t> trail;
+    TrailVec   trail;          // copy of the vessel's stored trail (trail_path.h)
 };
 static std::vector<ShipDraw> s_ships;
-static std::map<std::string, std::vector<lv_point_t>> s_trails;
+// Per-vessel trail: pts holds positions the glyph has already left; last is the newest
+// target, which also lays down the flow layer's segments.
+struct TrailRec { lv_point_t last; bool hasLast = false; TrailVec pts; };
+static std::map<std::string, TrailRec> s_trails;
 
 // Ship glyph (local coords, bow pointing up / -y). A simple elongated hull.
 static const float SHX[5] = {  0.0f,  5.0f,  4.0f, -4.0f, -5.0f };
@@ -390,18 +415,36 @@ static void sweep_timer_cb(lv_timer_t *t) {
 }
 
 // =============================== vessels =====================================
-static void draw_trail(lv_draw_ctx_t *d, const ShipDraw &sh, lv_color_t col) {
-    const int n = (int)sh.trail.size();
-    if (n < 2) return;
+// The trail: a short connector from the glyph's stern (its centre for a dot or Orb's ball)
+// to the newest stored point at full strength, then TRAIL_*_MM of stored track fading out
+// (trail_path.h). The stored part does not move during the glide, so only the connector,
+// which stays inside glyph_bbox, changes between updates.
+static void draw_trail(lv_draw_ctx_t *d, const ShipDraw &sh, lv_color_t col, float scale) {
+    if (sh.trail.empty() || s_trailLenPx <= 0.0f) return;
     lv_draw_line_dsc_t t;
     lv_draw_line_dsc_init(&t);
     t.color = col;
-    t.width = 2;
-    for (int i = 1; i < n; ++i) {
-        t.opa = (lv_opa_t)(30 + 150 * i / n);   // brighter so slow-built marine tracks read clearly
-        lv_point_t a = sh.trail[i - 1], b = sh.trail[i];
-        lv_draw_line(d, &t, &a, &b);
+
+    lv_point_t tail = sh.pos;
+    if (!orb() && !sh.stationary) {
+        const float th = sh.rotDeg * (float)M_PI / 180.0f;
+        const float back = SHY[2] * scale;                   // stern, in glyph coordinates
+        tail.x = (lv_coord_t)(sh.pos.x + (lv_coord_t)lroundf(-back * sinf(th)));
+        tail.y = (lv_coord_t)(sh.pos.y + (lv_coord_t)lroundf(back * cosf(th)));
     }
+    lv_point_t head = sh.trail.back();
+    if (trailpath::seg_len(tail, head) <= (float)TRAIL_CONNECT_MAX_PX) {
+        t.width = TRAIL_HEAD_W;
+        t.opa = TRAIL_HEAD_OPA;
+        lv_draw_line(d, &t, &tail, &head);
+    }
+    trailpath::walk(sh.trail, s_trailLenPx, TRAIL_PIECE_PX, [&](lv_point_t a, lv_point_t b, float f) {
+        const int opa = trailpath::fade_opa(f, TRAIL_HEAD_OPA, TRAIL_FADE_EXP);
+        if (opa < 4) return;
+        t.opa = (lv_opa_t)opa;
+        t.width = (lv_coord_t)trailpath::fade_width(f, TRAIL_HEAD_W, TRAIL_TAIL_W);
+        lv_draw_line(d, &t, &a, &b);
+    });
 }
 
 static void draw_ball(lv_draw_ctx_t *d, const ShipDraw &sh) {
@@ -503,7 +546,7 @@ static void ship_draw_cb(lv_event_t *e) {
         if (drg) {
             if (sh.inRange) {
                 if (balls >= ORB_BLIPS) continue;   // up to 7 in-range balls
-                draw_trail(d, sh, ORB_FLOW);
+                draw_trail(d, sh, ORB_FLOW, 1.0f);
                 draw_ball(d, sh);
                 balls++;
             } else {
@@ -515,7 +558,7 @@ static void ship_draw_cb(lv_event_t *e) {
             if (!sh.inRange) continue;            // phosphor shows in-range traffic only
             const bool isSel = (!s_selMmsi.empty() && s_selMmsi == sh.mmsi);
             const lv_color_t gcol = isSel ? VESSEL_SEL : VESSEL_BLUE;   // blue contacts, green when selected
-            draw_trail(d, sh, gcol);
+            draw_trail(d, sh, gcol, isSel ? 1.4f : 1.0f);
             draw_glyph(d, sh, gcol, isSel ? 1.4f : 1.0f);               // selected vessel a bit larger
             if (sh.alert) {
                 lv_draw_arc_dsc_t h;
@@ -669,11 +712,14 @@ bool sweepEnabled() { return s_sweepEnabled; }
 // must persist for many minutes (flowGenMax counts ~1 Hz updates, so ~= seconds).
 void setTrailLength(int level) {
     switch (level) {
-        case 0: s_trailMax = 0;  s_flowMax = 0;    s_flowGenMax = 0;   break;
-        case 1: s_trailMax = 12; s_flowMax = 600;  s_flowGenMax = 120; break;  // ~2 min
-        case 3: s_trailMax = 48; s_flowMax = 2000; s_flowGenMax = 900; break;  // ~15 min
-        default: s_trailMax = 24; s_flowMax = 1200; s_flowGenMax = 360; break; // ~6 min
+        case 0: s_trailLenPx = 0.0f;                             s_flowMax = 0;    s_flowGenMax = 0;   break;
+        case 1: s_trailLenPx = TRAIL_SHORT_MM * BOARD_PX_PER_MM; s_flowMax = 600;  s_flowGenMax = 120; break;  // ~2 min
+        case 3: s_trailLenPx = TRAIL_LONG_MM * BOARD_PX_PER_MM;  s_flowMax = 2000; s_flowGenMax = 900; break;  // ~15 min
+        default: s_trailLenPx = TRAIL_MED_MM * BOARD_PX_PER_MM;  s_flowMax = 1200; s_flowGenMax = 360; break; // ~6 min
     }
+    // a shorter setting takes effect now, not after each trail has grown past it
+    for (auto &kv : s_trails) trailpath::trim(kv.second.pts, s_trailLenPx, TRAIL_PTS_MAX);
+    for (ShipDraw &sh : s_ships) trailpath::trim(sh.trail, s_trailLenPx, TRAIL_PTS_MAX);
     if (s_flowMax == 0) { s_flow.clear(); s_trails.clear(); }
     else while ((int)s_flow.size() > s_flowMax) s_flow.pop_front();
     flow_redraw_all();
@@ -854,25 +900,25 @@ void update(const std::vector<Ship> &ships, const RadarSettings &s) {
         const std::string skey = key;
         present.insert(skey);
         if (d.inRange) {
-            std::vector<lv_point_t> &hist = s_trails[skey];
-            const bool moved = hist.empty() ||
-                               abs((int)hist.back().x - (int)target.x) > 0 ||
-                               abs((int)hist.back().y - (int)target.y) > 0;
+            TrailRec &rec = s_trails[skey];
+            const bool moved = !rec.hasLast ||
+                               rec.last.x != target.x || rec.last.y != target.y;
             if (moved) {
-                if (s_flowMax > 0 && !hist.empty()) {
-                    FlowSeg seg = { hist.back(), target, s_flowGen };
+                if (s_flowMax > 0 && rec.hasLast) {
+                    FlowSeg seg = { rec.last, target, s_flowGen };
                     s_flow.push_back(seg);
                     while ((int)s_flow.size() > s_flowMax) s_flow.pop_front();
                     flow_draw_seg(seg);
                 }
-                if (s_trailMax > 0) {
-                    hist.push_back(target);
-                    while ((int)hist.size() > s_trailMax) hist.erase(hist.begin());
-                } else {
-                    hist.clear();
-                }
+                // The trail keeps where the glyph has been, not where it is gliding to:
+                // the previous target goes in, the new one waits for the next update.
+                if (s_trailLenPx > 0.0f && rec.hasLast)
+                    trailpath::add_point(rec.pts, rec.last, TRAIL_MIN_STEP_PX);
+                trailpath::trim(rec.pts, s_trailLenPx, TRAIL_PTS_MAX);
+                rec.last = target;
+                rec.hasLast = true;
             }
-            d.trail = hist;
+            d.trail = rec.pts;
         }
         out.push_back(std::move(d));
     }

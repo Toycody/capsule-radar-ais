@@ -49,7 +49,7 @@ static int                  g_colorMode = COLOR_MODE_DEFAULT;      // 0=nav stat
 static uint32_t             g_watchMmsi = 0;                       // watched vessel ("a friend's boat"); 0 = off
 static int                  g_rotation = 0;                        // display rotation 0/1/2/3
 static bool                 g_useGps = false;                      // auto-set home from the LC76G GPS
-static int                  g_trailLen = 2;                        // vessel trails 0=off 1=short 2=med 3=long
+static int                  g_trailLen = 1;                        // vessel trails 0=off 1=short 2=med 3=long
 static volatile bool        g_onBattery = false;                   // discharging (set on core 1, read on core 0)
 static bool                 g_rtcSynced = false;                   // RTC written from NTP this session?
 static std::vector<Ship>    g_snap;                                // last snapshot (render + audio)
@@ -126,7 +126,7 @@ static void loadSettings() {
     g_alertMode        = p.getInt("alertmode", 2);
     g_proximityNm      = p.getFloat("proxnm", 0.0f);
     g_useGps           = p.getBool("usegps", false);
-    g_trailLen         = p.getInt("traillen", 2);
+    g_trailLen         = p.getInt("traillen", 1);
     g_idleDimMs        = p.getUInt("idledim", IDLE_DIM_MS);
     g_tz               = p.getString("tz", TZ_STR);
     g_apiKey           = p.getString("aiskey", AIS_API_KEY_FALLBACK);
